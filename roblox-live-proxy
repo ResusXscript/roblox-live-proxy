@@ -1,0 +1,298 @@
+// api/index.mjs - Vercel Function port of the ResusXscript Roblox proxy
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Content-Type": "application/json"
+};
+
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), { status, headers: CORS_HEADERS });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchReadyThumbnails(url, maxRetries = 5, delayMs = 450) {
+  let latestList = [];
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const res = await fetch(url, {
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" }
+    });
+    if (!res.ok) {
+      return latestList;
+    }
+
+    const json = await res.json();
+    const list = Array.isArray(json.data) ? json.data : [];
+    latestList = list;
+
+    if (list.length > 0 && list.every((item) => item.state === "Completed" && item.imageUrl)) {
+      return list;
+    }
+
+    const hasPending = list.some((item) => item.state === "Pending");
+    if (!hasPending && list.length > 0) {
+      return list;
+    }
+
+    await sleep(delayMs);
+  }
+
+  return latestList;
+}
+
+export default {
+  async fetch(request) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    // Support both /api/user and /user if rewritten
+    const path = url.pathname.startsWith("/api") ? url.pathname.slice(4) || "/" : url.pathname;
+
+    try {
+      if (path === "/search-users") {
+        const keyword = url.searchParams.get("keyword")?.trim();
+        if (!keyword) return jsonResponse({ error: "Missing keyword parameter" }, 400);
+
+        const rawLimit = Number(url.searchParams.get("limit") || "20");
+        const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(100, rawLimit)) : 20;
+        const cursor = url.searchParams.get("cursor")?.trim() || "";
+
+        const searchApiUrl = new URL("https://users.roblox.com/v1/users/search");
+        searchApiUrl.searchParams.set("keyword", keyword);
+        searchApiUrl.searchParams.set("limit", String(limit));
+        if (cursor) searchApiUrl.searchParams.set("cursor", cursor);
+
+        const searchRes = await fetch(searchApiUrl.toString(), {
+          headers: { "User-Agent": USER_AGENT, Accept: "application/json" }
+        });
+        if (!searchRes.ok) {
+          return jsonResponse({ error: `User search API failed (${searchRes.status})` }, searchRes.status);
+        }
+
+        const searchJson = await searchRes.json();
+        const users = Array.isArray(searchJson.data) ? searchJson.data : [];
+        const userIds = users.map((u) => u.id).filter(Boolean);
+
+        let headshotMap = {};
+        if (userIds.length > 0) {
+          const thumbUrl = `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${userIds.join(",")}&size=150x150&format=Png&isCircular=false`;
+          const thumbs = await fetchReadyThumbnails(thumbUrl, 4, 450);
+          for (const t of thumbs) {
+            headshotMap[t.targetId] = {
+              state: t.state || "Unknown",
+              imageUrl: t.imageUrl || ""
+            };
+          }
+        }
+
+        const enrichedUsers = users.map((u) => {
+          const hs = headshotMap[u.id] || { state: "Pending", imageUrl: "" };
+          return {
+            id: u.id,
+            name: u.name,
+            displayName: u.displayName,
+            hasVerifiedBadge: Boolean(u.hasVerifiedBadge),
+            previousUsernames: Array.isArray(u.previousUsernames) ? u.previousUsernames : [],
+            headshotState: hs.state,
+            headshotUrl: hs.imageUrl
+          };
+        });
+
+        return jsonResponse({
+          data: enrichedUsers,
+          nextPageCursor: searchJson.nextPageCursor || null,
+          previousPageCursor: searchJson.previousPageCursor || null
+        });
+      }
+
+      if (path === "/user") {
+        const username = url.searchParams.get("username")?.trim();
+        const explicitUserId = Number(url.searchParams.get("userId")?.trim() || "0");
+        let userId = explicitUserId > 0 ? explicitUserId : 0;
+
+        if (!userId) {
+          if (!username) return jsonResponse({ error: "Missing username or userId parameter" }, 400);
+
+          const lookupRes = await fetch("https://users.roblox.com/v1/usernames/users", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "User-Agent": USER_AGENT,
+              Accept: "application/json"
+            },
+            body: JSON.stringify({ usernames: [username], excludeBannedUsers: false })
+          });
+
+          if (lookupRes.ok) {
+            const lookupData = await lookupRes.json();
+            if (lookupData.data?.[0]?.id) userId = lookupData.data[0].id;
+          }
+        }
+
+        if (!userId) return jsonResponse({ error: "Player not found" }, 404);
+
+        const [profileRes, wearingRes] = await Promise.all([
+          fetch(`https://users.roblox.com/v1/users/${userId}`, {
+            headers: { "User-Agent": USER_AGENT, Accept: "application/json" }
+          }),
+          fetch(`https://avatar.roblox.com/v1/users/${userId}/currently-wearing`, {
+            headers: { "User-Agent": USER_AGENT, Accept: "application/json" }
+          })
+        ]);
+
+        if (!profileRes.ok) {
+          return jsonResponse({ error: `Profile fetch failed (${profileRes.status})` }, profileRes.status);
+        }
+
+        const profile = await profileRes.json();
+        const wearing = wearingRes.ok ? await wearingRes.json() : { assetIds: [] };
+
+        return jsonResponse({
+          id: profile.id,
+          name: profile.name,
+          displayName: profile.displayName,
+          description: profile.description || "No bio set.",
+          created: profile.created,
+          isBanned: Boolean(profile.isBanned),
+          hasVerifiedBadge: Boolean(profile.hasVerifiedBadge),
+          wearingAssetIds: Array.isArray(wearing.assetIds) ? wearing.assetIds : []
+        });
+      }
+
+      if (path === "/headshot") {
+        const userId = url.searchParams.get("userId")?.trim();
+        if (!userId) return jsonResponse({ error: "Missing userId parameter" }, 400);
+
+        const thumbUrl = `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${encodeURIComponent(userId)}&size=150x150&format=Png&isCircular=false`;
+        const thumbs = await fetchReadyThumbnails(thumbUrl, 5, 450);
+        const entry = thumbs[0] || {};
+
+        return jsonResponse({
+          userId,
+          state: entry.state || "Pending",
+          imageUrl: entry.imageUrl || ""
+        });
+      }
+
+      if (path === "/items") {
+        const keyword = url.searchParams.get("keyword")?.trim() || "";
+        const rawLimit = Number(url.searchParams.get("limit") || "20");
+        const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(120, rawLimit)) : 20;
+        const cursor = url.searchParams.get("cursor")?.trim() || "";
+
+        const searchUrl = new URL("https://catalog.roblox.com/v1/search/items/details");
+        if (keyword) searchUrl.searchParams.set("Keyword", keyword);
+        searchUrl.searchParams.set("Limit", String(limit));
+        if (cursor) searchUrl.searchParams.set("cursor", cursor);
+
+        const catRes = await fetch(searchUrl.toString(), {
+          headers: { "User-Agent": USER_AGENT, Accept: "application/json" }
+        });
+        if (!catRes.ok) {
+          return jsonResponse({ error: `Catalog API error: ${catRes.status}` }, catRes.status);
+        }
+
+        const catData = await catRes.json();
+        const items = Array.isArray(catData.data) ? catData.data : [];
+        const assetIds = items.filter((i) => i.itemType === "Asset" && i.id).map((i) => i.id);
+
+        let thumbMap = {};
+        if (assetIds.length > 0) {
+          const thumbUrl = `https://thumbnails.roblox.com/v1/assets?assetIds=${assetIds.join(",")}&size=150x150&format=Png&isCircular=false`;
+          const thumbs = await fetchReadyThumbnails(thumbUrl, 4, 450);
+          for (const t of thumbs) {
+            thumbMap[t.targetId] = {
+              state: t.state || "Unknown",
+              imageUrl: t.imageUrl || ""
+            };
+          }
+        }
+
+        const enriched = items.map((item) => {
+          const t = thumbMap[item.id] || { state: "Pending", imageUrl: "" };
+          return {
+            id: item.id,
+            name: item.name,
+            itemType: item.itemType,
+            assetType: item.assetType,
+            price: item.price ?? "Offsale / Free",
+            creatorName: item.creatorName,
+            creatorTargetId: item.creatorTargetId,
+            thumbnailState: t.state,
+            imageUrl: t.imageUrl
+          };
+        });
+
+        return jsonResponse({
+          data: enriched,
+          nextPageCursor: catData.nextPageCursor || null,
+          previousPageCursor: catData.previousPageCursor || null
+        });
+      }
+
+      if (path === "/wearing-details") {
+        const idsParam = url.searchParams.get("ids")?.trim();
+        if (!idsParam) return jsonResponse({ data: [] });
+
+        const ids = idsParam
+          .split(",")
+          .slice(0, 20)
+          .map((id) => Number(id.trim()))
+          .filter(Boolean);
+        if (ids.length === 0) return jsonResponse({ data: [] });
+
+        const itemsPayload = ids.map((id) => ({ itemType: "Asset", id }));
+        const [detailsRes, thumbs] = await Promise.all([
+          fetch("https://catalog.roblox.com/v1/catalog/items/details", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "User-Agent": USER_AGENT,
+              Accept: "application/json"
+            },
+            body: JSON.stringify({ items: itemsPayload })
+          }),
+          fetchReadyThumbnails(
+            `https://thumbnails.roblox.com/v1/assets?assetIds=${ids.join(",")}&size=150x150&format=Png&isCircular=false`,
+            4,
+            450
+          )
+        ]);
+
+        const detailsData = detailsRes.ok ? await detailsRes.json() : { data: [] };
+        const thumbMap = {};
+        for (const t of thumbs) thumbMap[t.targetId] = t.imageUrl || "";
+
+        const merged = (detailsData.data || []).map((item) => ({
+          id: item.id,
+          name: item.name,
+          assetType: item.assetType,
+          price: item.price ?? "Offsale",
+          imageUrl: thumbMap[item.id] || ""
+        }));
+
+        return jsonResponse({ data: merged });
+      }
+
+      return jsonResponse({
+        status: "ResusXscript Vercel Proxy Online",
+        endpoints: [
+          "/api/search-users?keyword=&limit=&cursor=",
+          "/api/user?username= or /api/user?userId=",
+          "/api/headshot?userId=",
+          "/api/items?keyword=&limit=&cursor=",
+          "/api/wearing-details?ids="
+        ]
+      });
+    } catch (err) {
+      return jsonResponse({ error: err.message || "Proxy internal error" }, 500);
+    }
+  }
+};
